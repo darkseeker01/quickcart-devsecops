@@ -1,0 +1,173 @@
+# QuickCart local stack.
+#   docker compose -f deploy/compose/docker-compose.yml up --build      (or: make up)
+#
+# Values come from deploy/compose/.env (copy .env.example). Every ${VAR:-default}
+# falls back to a DEV-ONLY default so `up` works with zero manual steps. Never use
+# these defaults outside a laptop.
+
+name: quickcart
+
+x-backend-env: &backend-env
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  JWT_SECRET: ${JWT_SECRET:-dev-only-jwt-secret-change-me-0123456789}
+  OTEL_ENABLED: ${OTEL_ENABLED:-false}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}
+
+x-rabbit-url: &rabbit-url amqp://${RABBITMQ_USER:-quickcart}:${RABBITMQ_PASSWORD:-dev-only-rabbit-password}@rabbitmq:5672/%2F
+
+x-backend-common: &backend-common
+  restart: unless-stopped
+  networks: [quickcart]
+
+services:
+  # ---------------------------------------------------------------- infra
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-quickcart}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev-only-postgres-password}
+      POSTGRES_DB: postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # -h 127.0.0.1 forces TCP: it fails while init scripts run (server listens on a socket only).
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d notifications_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks: [quickcart]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [quickcart]
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-quickcart}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-dev-only-rabbit-password}
+    ports:
+      - "15672:15672" # management UI (debugging)
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 20s
+    networks: [quickcart]
+
+  # ---------------------------------------------------------------- backend
+  user-service:
+    <<: *backend-common
+    build: ../../services/user-service
+    image: quickcart/user-service:local
+    environment:
+      <<: *backend-env
+      SERVICE_NAME: user-service
+      PORT: "8001"
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-quickcart}:${POSTGRES_PASSWORD:-dev-only-postgres-password}@postgres:5432/users_db
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@quickcart.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-dev-only-admin-password}
+    ports: ["8001:8001"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  product-service:
+    <<: *backend-common
+    build: ../../services/product-service
+    image: quickcart/product-service:local
+    environment:
+      <<: *backend-env
+      SERVICE_NAME: product-service
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-quickcart}:${POSTGRES_PASSWORD:-dev-only-postgres-password}@postgres:5432/products_db
+      PORT: "8002"
+      REDIS_URL: redis://redis:6379/0
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-dev-only-internal-token}
+      PRODUCT_CACHE_TTL_SECONDS: ${PRODUCT_CACHE_TTL_SECONDS:-60}
+    ports: ["8002:8002"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  order-service:
+    <<: *backend-common
+    build: ../../services/order-service
+    image: quickcart/order-service:local
+    environment:
+      <<: *backend-env
+      SERVICE_NAME: order-service
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-quickcart}:${POSTGRES_PASSWORD:-dev-only-postgres-password}@postgres:5432/orders_db
+      PORT: "8003"
+      RABBITMQ_URL: *rabbit-url
+      PRODUCT_SERVICE_URL: http://product-service:8002
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-dev-only-internal-token}
+    ports: ["8003:8003"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      product-service: { condition: service_started }
+
+  payment-service:
+    <<: *backend-common
+    build: ../../services/payment-service
+    image: quickcart/payment-service:local
+    environment:
+      <<: *backend-env
+      SERVICE_NAME: payment-service
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-quickcart}:${POSTGRES_PASSWORD:-dev-only-postgres-password}@postgres:5432/payments_db
+      PORT: "8004"
+      RABBITMQ_URL: *rabbit-url
+      PAYMENT_FAILURE_RATE: ${PAYMENT_FAILURE_RATE:-0.1}
+    ports: ["8004:8004"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+
+  notification-service:
+    <<: *backend-common
+    build: ../../services/notification-service
+    image: quickcart/notification-service:local
+    environment:
+      <<: *backend-env
+      SERVICE_NAME: notification-service
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-quickcart}:${POSTGRES_PASSWORD:-dev-only-postgres-password}@postgres:5432/notifications_db
+      PORT: "8005"
+      RABBITMQ_URL: *rabbit-url
+    ports: ["8005:8005"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+
+  # ---------------------------------------------------------------- frontend
+  frontend:
+    build: ../../frontend
+    image: quickcart/frontend:local
+    restart: unless-stopped
+    ports: ["3000:80"]
+    depends_on:
+      - user-service
+      - product-service
+      - order-service
+      - payment-service
+      - notification-service
+    networks: [quickcart]
+
+networks:
+  quickcart:
+    name: quickcart
+
+volumes:
+  postgres-data:
+  rabbitmq-data:
